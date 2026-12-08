@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,7 +28,64 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const discoveryMaxWindows = 1600
+const discoveryDefaultBudget = 120
+
+var errDiscoveryCatchUp = errors.New("registry catch-up deferred")
+
+type discoveryResult struct {
+	chain int
+	err   error
+}
+
+type discoveryRun struct {
+	deferred map[int]error
+	failures error
+}
+
+func rpcBudgetOrUnavailable(err error) bool {
+	var exhausted *rpcRetriesExhausted
+	return errors.Is(err, errRPCRequestBudget) || errors.Is(err, errRPCDeadline) || errors.As(err, &exhausted)
+}
+
+func (r *discoveryRun) record(chain int, err error) {
+	if err == nil {
+		return
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, entry := range joined.Unwrap() {
+			r.record(chain, entry)
+		}
+		return
+	}
+	if rpcBudgetOrUnavailable(err) || errors.Is(err, errDiscoveryCatchUp) {
+		r.deferred[chain] = errors.Join(r.deferred[chain], err)
+		return
+	}
+	r.failures = errors.Join(r.failures, err)
+}
+
+func (r *discoveryRun) warn(dryRun bool) {
+	if len(r.deferred) == 0 {
+		return
+	}
+	chains := make([]int, 0, len(r.deferred))
+	for chain := range r.deferred {
+		chains = append(chains, chain)
+	}
+	slices.Sort(chains)
+	var labels, details []string
+	for _, chain := range chains {
+		labels = append(labels, fmt.Sprintf("eip155:%d", chain))
+		details = append(details, fmt.Sprintf("eip155:%d: %s", chain, r.deferred[chain]))
+	}
+	message := fmt.Sprintf("Safe Harbor discovery deferred for %s. The next run will resume from saved progress.", strings.Join(labels, ", "))
+	slog.Warn(message, "details", strings.Join(details, "; "))
+	if !dryRun {
+		if err := sendDiscoveryAlert(message, false); err != nil {
+			slog.Warn("Could not deliver discovery warning", "error", err)
+		}
+	}
+}
 
 func runCheckNewAdoptions(cCtx *cli.Context) error {
 	dryRun := cCtx.Bool("dry-run")
@@ -63,10 +121,19 @@ func runCheckNewAdoptions(cCtx *cli.Context) error {
 		if err != nil {
 			return err
 		}
+		budget, err := chainRPCSetting("RPC_REQUEST_BUDGET", chain, discoveryDefaultBudget)
+		if err != nil {
+			return err
+		}
+		if budget == 0 {
+			return fmt.Errorf("RPC_REQUEST_BUDGET must be positive for chain %d", chain)
+		}
+		transport.budget = budget
 		transports[chain] = transport
 	}
-	var failures error
-	results := make(chan error, len(chains))
+	run := discoveryRun{deferred: make(map[int]error)}
+	defer run.warn(dryRun)
+	results := make(chan discoveryResult, len(chains))
 	gate := make(chan struct{}, 3)
 	for _, chain := range chains {
 		go func() {
@@ -74,28 +141,29 @@ func runCheckNewAdoptions(cCtx *cli.Context) error {
 			case gate <- struct{}{}:
 				defer func() { <-gate }()
 			case <-ctx.Done():
-				results <- ctx.Err()
+				results <- discoveryResult{chain, ctx.Err()}
 				return
 			}
-			results <- scanChain(ctx, db, agreementCol, chain, registries[chain], transports[chain])
+			results <- discoveryResult{chain, scanChain(ctx, db, agreementCol, chain, registries[chain], transports[chain])}
 		}()
 	}
 	for range chains {
-		failures = errors.Join(failures, <-results)
+		result := <-results
+		run.record(result.chain, result.err)
 	}
 	if dryRun {
-		return failures
+		return run.failures
 	}
 	agreements := db.Collection(agreementCol)
 	index := db.Collection(agreementCol + "_registrations")
 
 	docs, err := agreements.Documents(ctx).GetAll()
 	if err != nil {
-		return errors.Join(failures, fmt.Errorf("read published agreements: %w", err))
+		return errors.Join(run.failures, fmt.Errorf("read published agreements: %w", err))
 	}
 	listings, err := db.Collection(protocolCol).Documents(ctx).GetAll()
 	if err != nil {
-		return errors.Join(failures, err)
+		return errors.Join(run.failures, err)
 	}
 	referenced := make(map[string]bool)
 	for _, listing := range listings {
@@ -109,9 +177,8 @@ func runCheckNewAdoptions(cCtx *cli.Context) error {
 			published = append(published, doc.Data())
 		}
 	}
-	failures = errors.Join(failures, notifyPending(ctx, db, index, published, transports))
-	failures = errors.Join(failures, notifyCantina(docs, dryRun))
-	return failures
+	err = notifyPending(ctx, db, index, published, transports, &run)
+	return errors.Join(run.failures, err, notifyCantina(docs, false))
 }
 
 func scanChain(ctx context.Context, db *firestore.Client, agreementCol string, chain int, registries []config.Registry, transport *rpcTransport) error {
@@ -150,8 +217,7 @@ func scanChain(ctx context.Context, db *firestore.Client, agreementCol string, c
 		cancel()
 		if failed != nil {
 			failures = errors.Join(failures, fmt.Errorf("eip155:%d registry v%d %s: %w", chain, registry.Version, registry.Address, failed))
-			var throttled *rpcRetriesExhausted
-			if errors.As(failed, &throttled) {
+			if rpcBudgetOrUnavailable(failed) {
 				break
 			}
 		}
@@ -162,6 +228,9 @@ func scanChain(ctx context.Context, db *firestore.Client, agreementCol string, c
 			state, alert, err := classifyNotification(ctx, discoveryChain{client, head}, event, firstRegistrationDate(event), nil, lookup)
 			if err != nil {
 				failures = errors.Join(failures, fmt.Errorf("%s: %w", event.ID(), err))
+				if rpcBudgetOrUnavailable(err) {
+					break
+				}
 				continue
 			}
 			slog.Info("Dry-run registration disposition", "id", event.ID(), "state", state, "alert", alert)
@@ -200,12 +269,16 @@ func scanRegistry(ctx context.Context, db *firestore.Client, agreementCol string
 			return err
 		}
 	}
+	if start <= checkpoint.through {
+		slog.Info("Skipping ledger checkpoint history", "registry", registryCursorID(registry), "savedNextBlock", start, "throughBlock", checkpoint.through)
+		start, coveredFrom, bootstrap = checkpoint.through+1, checkpoint.completeFrom, true
+	}
 	if start > tip+1 {
 		if bootstrap {
 			slog.Info("Registry checkpoint is ahead of stable head", "chain", registry.Chain, "version", registry.Version, "registry", registry.Address, "from", start, "nextBlock", start, "stableHead", tip)
 			return nil
 		}
-		return fmt.Errorf("stable head %d is behind saved cursor %d", tip, start)
+		return fmt.Errorf("%w: stable head %d is behind saved cursor %d", errDiscoveryCatchUp, tip, start)
 	}
 	persist := func(event registration) error {
 		if db != nil {
@@ -238,8 +311,11 @@ func scanRegistry(ctx context.Context, db *firestore.Client, agreementCol string
 		}
 	}
 	next := start
+	defer func() {
+		slog.Info("Registry scan", "chain", registry.Chain, "version", registry.Version, "registry", registry.Address, "from", start, "nextBlock", next, "stableHead", tip)
+	}()
 
-	for windows := 0; next <= tip && windows < discoveryMaxWindows; {
+	for next <= tip {
 		end := min(next+width-1, tip)
 		callCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
 		logs, err := client.FilterLogs(callCtx, ethereum.FilterQuery{
@@ -275,20 +351,12 @@ func scanRegistry(ctx context.Context, db *firestore.Client, agreementCol string
 				return fmt.Errorf("persist %s: %w", event.ID(), err)
 			}
 		}
-		next = end + 1
 		if cursor != nil {
-			if err := saveRegistryCursor(ctx, db, cursor, next, coveredFrom); err != nil {
+			if err := saveRegistryCursor(ctx, db, cursor, end+1, coveredFrom); err != nil {
 				return err
 			}
 		}
-		windows++
-	}
-	slog.Info("Registry scan", "chain", registry.Chain, "version", registry.Version, "registry", registry.Address, "from", start, "nextBlock", next, "stableHead", tip)
-	if next <= tip {
-		if db == nil {
-			return fmt.Errorf("dry run left %d blocks unscanned", tip-next+1)
-		}
-		slog.Warn("Registry catch-up will resume on the next run", "chain", registry.Chain, "version", registry.Version, "remainingBlocks", tip-next+1)
+		next = end + 1
 	}
 	return nil
 }
@@ -392,7 +460,7 @@ type discoveryChain struct {
 	head   *ethtypes.Header
 }
 
-func notifyPending(ctx context.Context, db *firestore.Client, index *firestore.CollectionRef, agreements []map[string]any, transports map[int]*rpcTransport) error {
+func notifyPending(ctx context.Context, db *firestore.Client, index *firestore.CollectionRef, agreements []map[string]any, transports map[int]*rpcTransport, run *discoveryRun) error {
 	docs, err := index.Where("notificationState", "==", "pending").Documents(ctx).GetAll()
 	if err != nil {
 		return err
@@ -411,22 +479,26 @@ func notifyPending(ctx context.Context, db *firestore.Client, index *firestore.C
 		data := doc.Data()
 		event := indexedEvent(data)
 		chain := event.Registry.Chain
-		if unavailable[chain] {
+		if unavailable[chain] || rpcBudgetOrUnavailable(run.deferred[chain]) {
 			continue
 		}
 		connection, ok := chains[chain]
 		if !ok {
-			client, err := dialChain(ctx, chain, false, transports[chain])
+			transport, ok := transports[chain]
+			if !ok {
+				return errors.Join(failures, fmt.Errorf("indexed registration %s has unsupported chain %d", doc.Ref.ID, chain))
+			}
+			client, err := dialChain(ctx, chain, false, transport)
 			if err != nil {
 				unavailable[chain] = true
-				failures = errors.Join(failures, err)
+				run.record(chain, err)
 				continue
 			}
 			head, err := stableBlock(ctx, client)
 			if err != nil {
 				client.Close()
 				unavailable[chain] = true
-				failures = errors.Join(failures, err)
+				run.record(chain, err)
 				continue
 			}
 			connection = discoveryChain{client, head}
@@ -435,7 +507,7 @@ func notifyPending(ctx context.Context, db *firestore.Client, index *firestore.C
 		lookup := registrationHistoryLookup(cursors, index, rpcRegistrationLookup(connection.client))
 		state, alert, err := classifyNotification(ctx, connection, event, docDate(doc), agreements, lookup)
 		if err != nil {
-			failures = errors.Join(failures, fmt.Errorf("%s: %w", doc.Ref.ID, err))
+			run.record(chain, fmt.Errorf("%s: %w", doc.Ref.ID, err))
 			continue
 		}
 		if alert != "" {
@@ -617,12 +689,16 @@ func registrationHistoryLookup(cursors, index *firestore.CollectionRef, fallback
 		data := documentData(snapshot)
 		nextValue, _ := data["nextBlock"].(int64)
 		if nextValue <= 0 {
-			return nil, fmt.Errorf("receipt index for %s has no saved cursor", registryCursorID(registry))
+			return nil, fmt.Errorf("%w: receipt index for %s has no saved cursor", errDiscoveryCatchUp, registryCursorID(registry))
 		}
+		coveredFrom, _ := data["coveredFrom"].(int64)
 		next := uint64(nextValue)
+		if checkpoint := checkpointFor(registry); next <= checkpoint.through {
+			next, coveredFrom = checkpoint.through+1, int64(checkpoint.completeFrom)
+		}
 		if next <= last {
 			if last-next+1 > 10000 {
-				return nil, fmt.Errorf("receipt index for %s is still catching up (nextBlock=%d, stableHead=%d)", registryCursorID(registry), next, last)
+				return nil, fmt.Errorf("%w: receipt index for %s (nextBlock=%d, stableHead=%d)", errDiscoveryCatchUp, registryCursorID(registry), next, last)
 			}
 			recent, err := fallback(ctx, registry, adopter, max(first, next), last, lastIndex)
 			if recent != nil || err != nil {
@@ -633,7 +709,6 @@ func registrationHistoryLookup(cursors, index *firestore.CollectionRef, fallback
 		if indexedLast < first {
 			return nil, nil
 		}
-		coveredFrom, _ := data["coveredFrom"].(int64)
 		if indexedLast < last {
 			lastIndex = allLogIndices
 		}

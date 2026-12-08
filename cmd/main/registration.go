@@ -235,6 +235,8 @@ func rpcFailure(operation string, err error) error {
 	var rpcErr rpc.Error
 	var exhausted *rpcRetriesExhausted
 	switch {
+	case errors.Is(err, errRPCRequestBudget):
+		return fmt.Errorf("%s: %w", operation, errRPCRequestBudget)
 	case errors.As(err, &exhausted):
 		return fmt.Errorf("%s: %w", operation, exhausted)
 	case errors.As(err, &httpErr):
@@ -246,7 +248,7 @@ func rpcFailure(operation string, err error) error {
 	case errors.Is(err, context.Canceled):
 		return fmt.Errorf("%s: %w", operation, context.Canceled)
 	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%s: %w", operation, context.DeadlineExceeded)
+		return fmt.Errorf("%s: %w", operation, errRPCDeadline)
 	default:
 		return fmt.Errorf("%s: RPC request failed", operation)
 	}
@@ -261,7 +263,7 @@ func stableBlock(ctx context.Context, client *ethclient.Client) (*types.Header, 
 	}
 	var httpErr rpc.HTTPError
 	var exhausted *rpcRetriesExhausted
-	if errors.As(err, &httpErr) || errors.As(err, &exhausted) || retryableRPCTransport(err) || headCtx.Err() != nil {
+	if errors.As(err, &httpErr) || errors.As(err, &exhausted) || retryableRPCTransport(err) || headCtx.Err() != nil || errors.Is(err, errRPCRequestBudget) {
 		return nil, rpcFailure("read finalized block", err)
 	}
 	latest, err := client.BlockNumber(headCtx)

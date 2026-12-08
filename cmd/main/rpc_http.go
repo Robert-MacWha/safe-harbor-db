@@ -18,6 +18,9 @@ import (
 	"time"
 )
 
+var errRPCRequestBudget = errors.New("per-chain RPC request budget exhausted")
+var errRPCDeadline = errors.New("RPC request deadline exceeded")
+
 type rpcRetriesExhausted struct {
 	status int
 }
@@ -34,11 +37,12 @@ type rpcTransport struct {
 	delay             time.Duration
 	mu                sync.Mutex
 	next              time.Time
-	requests, retries int
+	requests, retries uint64
+	budget            uint64
 }
 
 func (t *rpcTransport) report(start time.Time, operation string) {
-	slog.Info("RPC summary", "operation", operation, "chain", t.chain, "requests", t.requests, "retries", t.retries, "duration", time.Since(start).Round(time.Millisecond))
+	slog.Info("RPC summary", "operation", operation, "chain", t.chain, "requests", t.requests, "retries", t.retries, "budget", t.budget, "duration", time.Since(start).Round(time.Millisecond))
 }
 
 func (t *rpcTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -48,14 +52,17 @@ func (t *rpcTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var payload []byte
 	var requestErr error
 	for attempt := 0; attempt < 5; attempt++ {
+		if t.budget > 0 && t.requests >= t.budget {
+			if attempt == 0 {
+				req.Body.Close()
+			}
+			return nil, errRPCRequestBudget
+		}
 		if err := waitRPC(req.Context(), time.Until(t.next)); err != nil {
 			if attempt == 0 {
 				req.Body.Close()
 			}
 			return nil, err
-		}
-		if attempt > 0 {
-			t.retries++
 		}
 		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 		call := req.Clone(ctx)
@@ -66,6 +73,9 @@ func (t *rpcTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 				cancel()
 				return nil, err
 			}
+		}
+		if attempt > 0 {
+			t.retries++
 		}
 		t.requests++
 		response, requestErr = http.DefaultTransport.RoundTrip(call)
