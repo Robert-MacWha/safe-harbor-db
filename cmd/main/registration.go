@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -174,7 +175,7 @@ func validateRegistration(ctx context.Context, client *ethclient.Client, receipt
 
 func registrationFromIndexedLog(ctx context.Context, client *ethclient.Client, receipt *types.Receipt, indexed types.Log, registry config.Registry) (registration, error) {
 	for _, log := range receipt.Logs {
-		if log != nil && log.Index == indexed.Index && log.BlockHash == indexed.BlockHash && log.BlockNumber == indexed.BlockNumber {
+		if log != nil && log.Index == indexed.Index && log.BlockNumber == indexed.BlockNumber && (indexed.BlockHash == (common.Hash{}) || log.BlockHash == indexed.BlockHash) {
 			return validateRegistration(ctx, client, receipt, *log, registry)
 		}
 	}
@@ -182,8 +183,10 @@ func registrationFromIndexedLog(ctx context.Context, client *ethclient.Client, r
 }
 
 func checkedChainClient(ctx context.Context, chain int, publicDryRun bool) (*ethclient.Client, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
+	return dialChain(ctx, chain, publicDryRun, nil)
+}
+
+func dialChain(ctx context.Context, chain int, publicDryRun bool, transport *rpcTransport) (*ethclient.Client, error) {
 	endpoint := osRPCURL(chain)
 	if chain == 1 && publicDryRun && endpoint == "" {
 		endpoint = "https://mainnet.gateway.tenderly.co"
@@ -191,10 +194,30 @@ func checkedChainClient(ctx context.Context, chain int, publicDryRun bool) (*eth
 	if endpoint == "" {
 		return nil, fmt.Errorf("RPC_URL_%d is unset", chain)
 	}
-	client, err := ethclient.DialContext(ctx, endpoint)
+	return dialRPC(ctx, chain, endpoint, transport)
+}
+
+func dialRPC(ctx context.Context, chain int, endpoint string, transport *rpcTransport) (*ethclient.Client, error) {
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	if transport == nil {
+		var err error
+		transport, err = chainRPCTransport(chain)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !strings.HasPrefix(endpoint, "https://") && !strings.HasPrefix(endpoint, "http://") {
+		return nil, fmt.Errorf("RPC_URL_%d must use HTTP or HTTPS for retry and pacing", chain)
+	}
+	rpcClient, err := rpc.DialOptions(ctx, endpoint, rpc.WithHTTPClient(&http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}))
 	if err != nil {
 		return nil, fmt.Errorf("could not dial RPC for chain %d", chain)
 	}
+	client := ethclient.NewClient(rpcClient)
 	id, err := client.ChainID(ctx)
 	if err != nil {
 		client.Close()
@@ -210,9 +233,14 @@ func checkedChainClient(ctx context.Context, chain int, publicDryRun bool) (*eth
 func rpcFailure(operation string, err error) error {
 	var httpErr rpc.HTTPError
 	var rpcErr rpc.Error
+	var exhausted *rpcRetriesExhausted
 	switch {
+	case errors.As(err, &exhausted):
+		return fmt.Errorf("%s: %w", operation, exhausted)
 	case errors.As(err, &httpErr):
 		return fmt.Errorf("%s: RPC HTTP status %d", operation, httpErr.StatusCode)
+	case errors.Is(err, ethereum.NotFound):
+		return fmt.Errorf("%s: RPC result not found", operation)
 	case errors.As(err, &rpcErr):
 		return fmt.Errorf("%s: RPC error code %d", operation, rpcErr.ErrorCode())
 	case errors.Is(err, context.Canceled):
@@ -225,11 +253,16 @@ func rpcFailure(operation string, err error) error {
 }
 
 func stableBlock(ctx context.Context, client *ethclient.Client) (*types.Header, error) {
-	headCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	headCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
 	head, err := client.HeaderByNumber(headCtx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
 	if err == nil {
 		return head, nil
+	}
+	var httpErr rpc.HTTPError
+	var exhausted *rpcRetriesExhausted
+	if errors.As(err, &httpErr) || errors.As(err, &exhausted) || retryableRPCTransport(err) || headCtx.Err() != nil {
+		return nil, rpcFailure("read finalized block", err)
 	}
 	latest, err := client.BlockNumber(headCtx)
 	if err != nil {
@@ -285,7 +318,7 @@ func latestAdoptionLog(ctx context.Context, client *ethclient.Client, registry c
 	width := last - first + 1
 	for last >= first {
 		start := max(first, last-min(last, width-1))
-		callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		callCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
 		logs, err := client.FilterLogs(callCtx, ethereum.FilterQuery{
 			FromBlock: new(big.Int).SetUint64(start),
 			ToBlock:   new(big.Int).SetUint64(last),
@@ -355,7 +388,7 @@ func requireCurrentRegistration(ctx context.Context, client *ethclient.Client, h
 		if pointer == event.Agreement {
 			return fmt.Errorf("%w: V3 is effective for adopter %s", errHistoricalRegistration, event.Adopter)
 		}
-		migrated, err := latestAdoptionLog(ctx, client, registry, event.Adopter, registry.FirstBlock, registry.FirstBlock, allLogIndices)
+		migrated, err := lookup(ctx, registry, event.Adopter, registry.FirstBlock, registry.FirstBlock, allLogIndices)
 		if err != nil {
 			return err
 		}
@@ -364,7 +397,7 @@ func requireCurrentRegistration(ctx context.Context, client *ethclient.Client, h
 			if err != nil {
 				return err
 			}
-			copied, err := validateRegistration(ctx, client, receipt, *migrated, registry)
+			copied, err := registrationFromIndexedLog(ctx, client, receipt, *migrated, registry)
 			if err != nil {
 				return err
 			}
@@ -409,7 +442,8 @@ func requireCurrentRegistration(ctx context.Context, client *ethclient.Client, h
 	if latest == nil {
 		return fmt.Errorf("provider or index omitted the selected adoption from registry log history")
 	}
-	if latest.TxHash != event.Log.TxHash || latest.Index != event.Log.Index || latest.BlockHash != event.Log.BlockHash {
+	if latest.TxHash != event.Log.TxHash || latest.Index != event.Log.Index || latest.BlockNumber != event.Log.BlockNumber ||
+		latest.BlockHash != (common.Hash{}) && latest.BlockHash != event.Log.BlockHash {
 		return fmt.Errorf("%w: latest registry event is %s/%d", errHistoricalRegistration, latest.TxHash, latest.Index)
 	}
 	return nil

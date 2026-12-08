@@ -23,6 +23,7 @@ import (
 	"cloud.google.com/go/firestore"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/joho/godotenv"
 	"github.com/urfave/cli/v2"
@@ -106,7 +107,13 @@ func runOnchainImport(cCtx *cli.Context, version int) error {
 		return fmt.Errorf("dry run previews a new listing only; --force requires live Firestore listing and agreement state")
 	}
 
-	client, err := checkedChainClient(ctx, chain, dryRun)
+	started := time.Now()
+	transport, err := chainRPCTransport(chain)
+	if err != nil {
+		return err
+	}
+	defer transport.report(started, "import "+slug)
+	client, err := dialChain(ctx, chain, dryRun, transport)
 	if err != nil {
 		return err
 	}
@@ -138,7 +145,7 @@ func runOnchainImport(cCtx *cli.Context, version int) error {
 		return fmt.Errorf("registration %s withdraws an agreement", event.ID())
 	}
 	protocolCol, agreementCol := getCollectionNames(cCtx)
-	lookup := rpcRegistrationLookup(client)
+	var index *firestore.CollectionRef
 	var db *firestore.Client
 	if !dryRun {
 		db, err = firebase.NewFirestoreClient()
@@ -146,9 +153,9 @@ func runOnchainImport(cCtx *cli.Context, version int) error {
 			return err
 		}
 		defer db.Close()
-		lookup = registrationHistoryLookup(db.Collection(agreementCol+"_cursors"), db.Collection(agreementCol+"_registrations"), lookup, false)
+		index = db.Collection(agreementCol + "_registrations")
 	}
-	if err := requireCurrentRegistration(ctx, client, head, event, lookup); err != nil {
+	if err := requireCurrentRegistration(ctx, client, head, event, importHistoryLookup(index, event)); err != nil {
 		return err
 	}
 	details, schema, name, err := agreementDetails(ctx, client, event, head.Number, !dryRun)
@@ -447,4 +454,19 @@ func publicationFields(event registration, first time.Time) map[string]any {
 	fields["originalDateUnresolved"] = false
 	fields["original_adoption_date"] = first
 	return fields
+}
+
+func importHistoryLookup(index *firestore.CollectionRef, selected registration) registrationLookup {
+	return func(ctx context.Context, registry config.Registry, adopter common.Address, first, last, lastIndex uint64) (*ethtypes.Log, error) {
+		latest, err := indexedAdoptionLog(ctx, index, registry, adopter, first, last, lastIndex)
+		if err != nil {
+			return nil, err
+		}
+		if registry == selected.Registry && adopter == selected.Adopter &&
+			selected.Log.BlockNumber >= first && selected.Log.BlockNumber <= last &&
+			(selected.Log.BlockNumber < last || uint64(selected.Log.Index) <= lastIndex) {
+			return laterLog(&selected.Log, latest), nil
+		}
+		return latest, nil
+	}
 }

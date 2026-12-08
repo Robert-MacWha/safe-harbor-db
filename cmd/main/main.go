@@ -120,7 +120,7 @@ func main() {
 					},
 					&cli.BoolFlag{
 						Name:  "dry-run",
-						Usage: "Scan and log without saving cursors or sending notifications",
+						Usage: "Scan from evidence checkpoints without Firestore credentials or notifications",
 						Value: false,
 					},
 				},
