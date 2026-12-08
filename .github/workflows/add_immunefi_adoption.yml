@@ -31,12 +31,16 @@ jobs:
 
             - run: go mod download
 
-            - run: go build -o main cmd/main/main.go
+            - run: go build -o main ./cmd/main
 
             - name: Run the program
+              env:
+                  ADOPTION_ID: ${{ inputs.immunefi-slug }}
+                  DEFILLAMA_SLUG: ${{ inputs.defiliama-slug }}
+                  FORCE: ${{ inputs.force }}
               run: |
                   ./main add-immunefi-adoption \
-                    --immunefi-slug=${{ github.event.inputs.immunefi-slug }} \
-                    --defiliama-slug=${{ github.event.inputs.defiliama-slug }} \
-                    --force=${{ github.event.inputs.force }} \
+                    --immunefi-slug="$ADOPTION_ID" \
+                    --defiliama-slug="$DEFILLAMA_SLUG" \
+                    --force="${FORCE:-false}" \
                     --prod=true

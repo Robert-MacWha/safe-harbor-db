@@ -2,10 +2,6 @@ package main
 
 import (
 	"SHDB/pkg/cantina"
-	"SHDB/pkg/config"
-	adoptv2 "SHDB/pkg/contracts/adoptiondetailsv2"
-	"SHDB/pkg/contracts/safeharbor"
-	"SHDB/pkg/contracts/safeharbor_v3"
 	"SHDB/pkg/deduab"
 	"SHDB/pkg/defiliama"
 	"SHDB/pkg/firebase"
@@ -13,13 +9,13 @@ import (
 	"SHDB/pkg/telegram"
 	"SHDB/pkg/types"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"time"
 
 	"cloud.google.com/go/firestore"
-	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/joho/godotenv"
@@ -34,134 +30,16 @@ const (
 	AgreementCollectionName = "safeHarborAgreements"
 )
 
-const EtherscanErrNoTxns string = "etherscan server: No transactions found"
-
-// TODO: Add refresh-contract-names command
 func main() {
 	app := &cli.App{
-		Name:  "shdb",
-		Usage: "SHDB is a cli manager for Skylock's firestore safe harbor database",
+		Name:     "shdb",
+		Usage:    "SHDB is a cli manager for Skylock's firestore safe harbor database",
+		Metadata: make(map[string]any),
 		Commands: []*cli.Command{
-			{
-				Name:   "add-adoption",
-				Usage:  "Add an adoption to the database",
-				Action: runAddAdoption,
-				Flags: []cli.Flag{
-					&cli.StringFlag{
-						Name:     "slug",
-						Usage:    "Defiliama slug of the adopting protocol",
-						Required: true,
-					},
-					&cli.Int64Flag{
-						Name:     "chain",
-						Usage:    "Chain ID of the adoption transaction",
-						Required: true,
-					},
-					&cli.StringFlag{
-						Name:     "txhash",
-						Usage:    "Transaction hash of the safe harbor adoption",
-						Required: true,
-					},
-					&cli.StringFlag{
-						Name:  "adoptionProposalUri",
-						Usage: "URI of the adoption proposal",
-					},
-					&cli.StringFlag{
-						Name:  "bugBounty",
-						Usage: "Protocol's bug bounty program URL",
-					},
-					&cli.BoolFlag{
-						Name:  "force",
-						Usage: "Force the command to run even if the protocol already exists in the database",
-						Value: false,
-					},
-					&cli.BoolFlag{
-						Name:  "prod",
-						Usage: "Run in production mode. If false, writes to a test collection",
-						Value: false,
-					},
-				},
-			},
-			{
-				Name:   "add-adoption-v2",
-				Usage:  "Add a v2 adoption to the database",
-				Action: runAddAdoptionV2,
-				Flags: []cli.Flag{
-					&cli.StringFlag{
-						Name:     "slug",
-						Usage:    "Defiliama slug of the adopting protocol",
-						Required: true,
-					},
-					&cli.Int64Flag{
-						Name:     "chain",
-						Usage:    "Chain ID of the adoption transaction",
-						Required: true,
-					},
-					&cli.StringFlag{
-						Name:     "txhash",
-						Usage:    "Transaction hash of the safe harbor adoption",
-						Required: true,
-					},
-					&cli.StringFlag{
-						Name:  "adoptionProposalUri",
-						Usage: "URI of the adoption proposal",
-					},
-					&cli.StringFlag{
-						Name:  "bugBounty",
-						Usage: "Protocol's bug bounty program URL",
-					},
-					&cli.BoolFlag{
-						Name:  "force",
-						Usage: "Force the command to run even if the protocol already exists in the database",
-						Value: false,
-					},
-					&cli.BoolFlag{
-						Name:  "prod",
-						Usage: "Run in production mode. If false, writes to a test collection",
-						Value: false,
-					},
-				},
-			},
-			{
-				Name:   "add-adoption-v3",
-				Usage:  "Add a v3 adoption to the database",
-				Action: runAddAdoptionV3,
-				Flags: []cli.Flag{
-					&cli.StringFlag{
-						Name:     "slug",
-						Usage:    "Defiliama slug of the adopting protocol",
-						Required: true,
-					},
-					&cli.Int64Flag{
-						Name:     "chain",
-						Usage:    "Chain ID of the adoption transaction",
-						Required: true,
-					},
-					&cli.StringFlag{
-						Name:     "txhash",
-						Usage:    "Transaction hash of the safe harbor adoption",
-						Required: true,
-					},
-					&cli.StringFlag{
-						Name:  "adoptionProposalUri",
-						Usage: "URI of the adoption proposal",
-					},
-					&cli.StringFlag{
-						Name:  "bugBounty",
-						Usage: "Protocol's bug bounty program URL",
-					},
-					&cli.BoolFlag{
-						Name:  "force",
-						Usage: "Force the command to run even if the protocol already exists in the database",
-						Value: false,
-					},
-					&cli.BoolFlag{
-						Name:  "prod",
-						Usage: "Run in production mode. If false, writes to a test collection",
-						Value: false,
-					},
-				},
-			},
+			onchainImportCommand("add-adoption", 1),
+			onchainImportCommand("add-adoption-v2", 2),
+			onchainImportCommand("add-adoption-v3", 3),
+			originalDatesCommand(),
 			{
 				Name:   "add-cantina-adoption",
 				Usage:  "Adds an adoption from Cantina to the database",
@@ -242,7 +120,7 @@ func main() {
 					},
 					&cli.BoolFlag{
 						Name:  "dry-run",
-						Usage: "Only check and log, don't send notifications",
+						Usage: "Scan and log without saving cursors or sending notifications",
 						Value: false,
 					},
 				},
@@ -250,16 +128,16 @@ func main() {
 		},
 	}
 
-	slog.SetDefault(slog.New(tint.NewHandler(os.Stdout, &tint.Options{
+	slog.SetDefault(slog.New(tint.NewHandler(os.Stderr, &tint.Options{
 		AddSource: true,
 		Level:     slog.LevelDebug,
 	})))
 
 	err := app.Run(os.Args)
 	if err != nil {
-		if os.Getenv("DEV") != "1" {
+		if os.Getenv("DEV") != "1" && app.Metadata["dry-run"] != true {
 			telegram.SendNotification(
-				fmt.Sprintf("Error running SHDB: %s", err),
+				"Error running SHDB. Review the GitHub Actions log.",
 				os.Getenv("TELEGRAM_BOT_TOKEN"),
 				os.Getenv("TELEGRAM_CHAT_ID"),
 			)
@@ -268,102 +146,6 @@ func main() {
 		slog.Error("app.Run", "error", err)
 		os.Exit(1)
 	}
-}
-
-func runAddAdoption(cCtx *cli.Context) error {
-	_ = godotenv.Load()
-
-	//* Load config
-	slug := cCtx.String("slug")
-	chain := cCtx.Int("chain")
-	txHashStr := cCtx.String("txhash")
-	force := cCtx.Bool("force")
-	adoptionProposalUri := cCtx.String("adoptionProposalUri")
-	bugBounty := cCtx.String("bugBounty")
-	txhash := common.HexToHash(txHashStr)
-
-	protocolCol, agreementCol := getCollectionNames(cCtx)
-
-	err := addAdoptionOnchain(
-		protocolCol,
-		agreementCol,
-		slug,
-		chain,
-		txhash,
-		adoptionProposalUri,
-		bugBounty,
-		force,
-		types.SealV1,
-		&AgreementDetailsV1Fetcher{chain: chain},
-	)
-	if err != nil {
-		return fmt.Errorf("addAdoptionOnchain: %w", err)
-	}
-
-	return nil
-}
-
-func runAddAdoptionV2(cCtx *cli.Context) error {
-	_ = godotenv.Load()
-
-	slug := cCtx.String("slug")
-	chain := cCtx.Int("chain")
-	txHashStr := cCtx.String("txhash")
-	force := cCtx.Bool("force")
-	adoptionProposalUri := cCtx.String("adoptionProposalUri")
-	bugBounty := cCtx.String("bugBounty")
-	txhash := common.HexToHash(txHashStr)
-
-	protocolCol, agreementCol := getCollectionNames(cCtx)
-
-	err := addAdoptionOnchain(protocolCol,
-		agreementCol,
-		slug,
-		chain,
-		txhash,
-		adoptionProposalUri,
-		bugBounty,
-		force,
-		types.SealV2,
-		&AgreementDetailsV2Fetcher{chain: chain},
-	)
-	if err != nil {
-		return fmt.Errorf("addAdoptionOnchain: %w", err)
-	}
-
-	return nil
-}
-
-func runAddAdoptionV3(cCtx *cli.Context) error {
-	_ = godotenv.Load()
-
-	slug := cCtx.String("slug")
-	chain := cCtx.Int("chain")
-	txHashStr := cCtx.String("txhash")
-	force := cCtx.Bool("force")
-	adoptionProposalUri := cCtx.String("adoptionProposalUri")
-	bugBounty := cCtx.String("bugBounty")
-	txhash := common.HexToHash(txHashStr)
-
-	protocolCol, agreementCol := getCollectionNames(cCtx)
-
-	err := addAdoptionOnchain(
-		protocolCol,
-		agreementCol,
-		slug,
-		chain,
-		txhash,
-		adoptionProposalUri,
-		bugBounty,
-		force,
-		types.SealV2,
-		&AgreementDetailsV3Fetcher{chain: chain},
-	)
-	if err != nil {
-		return fmt.Errorf("addAdoptionOnchain: %w", err)
-	}
-
-	return nil
 }
 
 func runAddCantinaAdoption(cCtx *cli.Context) error {
@@ -394,71 +176,35 @@ func runAddCantinaAdoption(cCtx *cli.Context) error {
 	return nil
 }
 
-func runRefreshTvl(cCtx *cli.Context) error {
-	_ = godotenv.Load()
-
-	//* Load config
-	slug := cCtx.String("slug")
-
-	protocolCol, _ := getCollectionNames(cCtx)
-
-	fClient, err := firebase.NewFirestoreClient()
-	if err != nil {
-		return fmt.Errorf("NewFirestoreClient: %w", err)
-	}
-
-	//* Refresh single protocol
-	if slug != "all" {
-		return refreshTvl(fClient, protocolCol, slug)
-	}
-
-	//* Refresh all protocols
-	protocols := fClient.Collection(protocolCol)
-	documents, err := protocols.Documents(context.Background()).GetAll()
-	if err != nil {
-		return fmt.Errorf("firestore.GetAll: %w", err)
-	}
-
-	for _, doc := range documents {
-		slug := doc.Ref.ID
-		slog.Info("Refreshing TVL for protocol", "protocol", slug)
-		err = refreshTvl(fClient, protocolCol, slug)
-		if err != nil {
-			slog.Warn("refreshTvl", "error", err)
-		}
-	}
-
-	return nil
-}
-
 func runRefreshChildContracts(cCtx *cli.Context) error {
 	_ = godotenv.Load()
-
-	//* Load config
 	_, agreementCol := getCollectionNames(cCtx)
-
 	fClient, err := firebase.NewFirestoreClient()
 	if err != nil {
 		return fmt.Errorf("NewFirestoreClient: %w", err)
 	}
+	defer fClient.Close()
 
-	//* Refresh all protocols
-	protocols := fClient.Collection(agreementCol)
-	documents, err := protocols.Documents(context.Background()).GetAll()
+	ctx, cancel := context.WithTimeout(cCtx.Context, 30*time.Minute)
+	defer cancel()
+	documents, err := fClient.Collection(agreementCol).Documents(ctx).GetAll()
 	if err != nil {
-		return fmt.Errorf("firestore.GetAll: %w", err)
+		return err
 	}
-
+	client := deduab.NewClient()
+	var failures error
 	for _, doc := range documents {
-		slug := doc.Ref.ID
-		slog.Info("Refreshing child contracts for agreement", "slug", slug)
-		err = refreshChildContracts(fClient, agreementCol, slug)
-		if err != nil {
-			slog.Warn("refreshChildContracts", "error", err)
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failures, err)
+		}
+		if doc.Data()["version"] != string(types.SealV1) {
+			continue
+		}
+		if err := refreshChildContractSealV1(ctx, doc, client); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("%s: %w", doc.Ref.ID, err))
 		}
 	}
-
-	return nil
+	return failures
 }
 
 func runRefreshAdoptionDates(cCtx *cli.Context) error {
@@ -487,279 +233,6 @@ func runRefreshAdoptionDates(cCtx *cli.Context) error {
 	}
 
 	return nil
-}
-
-func runCheckNewAdoptions(cCtx *cli.Context) error {
-	_ = godotenv.Load()
-
-	//* Load config
-	dryRun := cCtx.Bool("dry-run")
-	botToken := os.Getenv("TELEGRAM_BOT_TOKEN")
-	chatID := os.Getenv("TELEGRAM_CHAT_ID")
-
-	_, agreementCol := getCollectionNames(cCtx)
-
-	fClient, err := firebase.NewFirestoreClient()
-	if err != nil {
-		return fmt.Errorf("NewFirestoreClient: %w", err)
-	}
-
-	cClient, err := cantina.NewClient()
-	if err != nil {
-		return fmt.Errorf("NewClient: %w", err)
-	}
-
-	//* Get new adoptions
-	newCantinaAdoptions, err := checkNewCantinaAdoptions(cClient, fClient, agreementCol)
-	if err != nil {
-		return err
-	}
-
-	newOnchainAdoptions, err := checkNewOnchainAdoptions(fClient, agreementCol)
-	if err != nil {
-		return fmt.Errorf("checkNewOnchainAdoptions: %w", err)
-	}
-
-	var newAdoptions []string
-	newAdoptions = append(newAdoptions, newCantinaAdoptions...)
-	newAdoptions = append(newAdoptions, newOnchainAdoptions...)
-
-	if len(newAdoptions) == 0 {
-		slog.Info("No new adoptions found")
-		return nil
-	}
-
-	//* Send TG notification
-	message := "🚨 *New Safe Harbor Adoptions Found*\n\n"
-	for _, slug := range newAdoptions {
-		message += fmt.Sprintf("- `%s`\n", slug)
-	}
-	message += "\nRun the `add-*-adoption` github action to add them to the database."
-
-	slog.Info("New adoptions found", "count", len(newAdoptions), "message", message)
-	if !dryRun {
-		err := telegram.SendNotification(message, botToken, chatID)
-		if err != nil {
-			return fmt.Errorf("SendNotification: %w", err)
-		}
-	}
-
-	return nil
-}
-
-type DetailFetcher interface {
-	GetDetails(txhash common.Hash) (common.Address, interface{}, error)
-}
-
-// Universal adoption addter for v1, 2, and 3
-func addAdoptionOnchain(
-	protocolCol string,
-	agreementCol string,
-	slug string,
-	chain int,
-	txhash common.Hash,
-	adoptionProposalUri string,
-	bugBounty string,
-	force bool,
-	version types.SafeHarborVersion,
-	detailFetcher DetailFetcher,
-) error {
-	fClient, err := firebase.NewFirestoreClient()
-	if err != nil {
-		return fmt.Errorf("NewFirestoreClient: %w", err)
-	}
-
-	eClient, err := getChainClient(chain)
-	if err != nil {
-		return fmt.Errorf("getChainClient: %w", err)
-	}
-
-	protocol, err := defiliama.GetProtocol(slug)
-	if err != nil {
-		slog.Error("defiliama.GetProtocol", "slug", slug, "error", err)
-		slog.Info("Falling back to no Defiliama protocol data")
-
-		protocol = types.Protocol{
-			Slug:      slug,
-			Name:      slug,
-			BugBounty: bugBounty,
-		}
-	}
-	protocol.BugBounty = bugBounty
-
-	// Fetch safe harbor adoption from blockchain
-	txbody, _, err := eClient.TransactionByHash(context.Background(), txhash)
-	if err != nil {
-		return fmt.Errorf("rpc.TransactionByHash: %w", err)
-	}
-
-	receipt, err := eClient.TransactionReceipt(context.Background(), txhash)
-	if err != nil {
-		return fmt.Errorf("rpc.TransactionReceipt: %w", err)
-	}
-
-	sender, err := eClient.TransactionSender(context.Background(), txbody, receipt.BlockHash, receipt.TransactionIndex)
-	if err != nil {
-		return fmt.Errorf("types.Sender: %w", err)
-	}
-
-	agreementAddress, details, err := detailFetcher.GetDetails(txhash)
-	if err != nil {
-		return fmt.Errorf("GetDetails: %w", err)
-	}
-
-	protocolDocRef, err := uploadProtocol(fClient, protocol, protocolCol, force)
-	if err != nil {
-		return fmt.Errorf("uploadProtocol: %w", err)
-	}
-
-	// Create safe harbor adoption
-	fAdoption := types.SafeHarborAgreementGeneric{
-		SafeHarborAgreementBase: types.SafeHarborAgreementBase{
-			AdoptionProposalURI: adoptionProposalUri,
-			Protocol:            protocolDocRef,
-			Slug:                "onchain-" + txhash.String(),
-			Version:             version,
-		},
-		AgreementDetails:    details,
-		AgreementAddress:    agreementAddress.String(),
-		CreatedAt:           txbody.Time(),
-		Creator:             sender.String(),
-		RegistryTransaction: txhash.String(),
-		RegistryChainID:     chain,
-	}
-
-	// Upload safe harbor adoption
-	slog.Info("Uploading adoption", "adoption", txhash.String())
-	agreementDocRef := fClient.Collection(agreementCol).Doc(txhash.String())
-	_, err = agreementDocRef.Set(context.Background(), fAdoption)
-	if err != nil {
-		return fmt.Errorf("firestore.Set: %w", err)
-	}
-
-	// Update protocol with safe harbor agreement reference
-	slog.Info("Updating protocol with safe harbor agreement reference")
-	protocol.SafeHarborAgreement = agreementDocRef
-	_, err = protocolDocRef.Set(context.Background(), protocol)
-	if err != nil {
-		return fmt.Errorf("firestore.Set: %w", err)
-	}
-
-	slog.Info("Successfully added adoption to database")
-	// Send Telegram notification
-	telegramMessage := "🚨 New Safe Harbor Adoption\n\n"
-	telegramMessage += fmt.Sprintf("Protocol: %s\n", slug)
-	telegramMessage += fmt.Sprintf("URL: https://safe-harbor-d9e89.web.app/database/%s\n", slug)
-
-	err = telegram.SendNotification(telegramMessage, os.Getenv("TELEGRAM_BOT_TOKEN"), os.Getenv("TELEGRAM_CHAT_ID"))
-	if err != nil {
-		slog.Error("Failed to send Telegram notification", "error", err)
-	}
-
-	return nil
-}
-
-type AgreementDetailsV1Fetcher struct {
-	chain int
-}
-
-func (f *AgreementDetailsV1Fetcher) GetDetails(txhash common.Hash) (common.Address, interface{}, error) {
-	eClient, err := getChainClient(f.chain)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("getChainClient: %w", err)
-	}
-
-	agreementAddress, rawAgreement, err := safeharbor.GetAgreement(txhash, eClient)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("getAgreement: %w", err)
-	}
-
-	agreementDetails := types.AgreementDetailsV1{}
-	err = agreementDetails.FromRawAgreementDetails(rawAgreement)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("FromRawAgreementDetails: %w", err)
-	}
-
-	scanClient, err := getScanClient(f.chain)
-	if err == nil {
-		slog.Info("Naming addresses...")
-		agreementDetails.TryNameAddresses(scanClient)
-	} else {
-		slog.Warn("getScanClient", "error", err)
-	}
-
-	return *agreementAddress, agreementDetails, nil
-}
-
-type AgreementDetailsV2Fetcher struct {
-	chain int
-}
-
-func (f *AgreementDetailsV2Fetcher) GetDetails(txhash common.Hash) (common.Address, interface{}, error) {
-	eClient, err := getChainClient(f.chain)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("getChainClient: %w", err)
-	}
-
-	agreementAddress, err := safeharbor.GetAgreementAddress(txhash, eClient)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("GetAgreementAddress: %w", err)
-	}
-
-	v2Contract, err := adoptv2.NewAdoptiondetails(*agreementAddress, eClient)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("adoptiondetailsv2.NewAdoptiondetails: %w", err)
-	}
-	rawDetails, err := v2Contract.GetDetails(nil)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("adoptiondetailsv2.GetDetails: %w", err)
-	}
-
-	details := types.AgreementDetailsV2{}
-	details.FromRawAgreementDetails(rawDetails)
-
-	// Best-effort naming for EVM chains using CAIP-2 eip155:<id>
-	details.TryNameAddressesByCAIP2(func(chainID int) (scan.Client, error) {
-		return getScanClient(chainID)
-	})
-
-	return *agreementAddress, details, nil
-}
-
-type AgreementDetailsV3Fetcher struct {
-	chain int
-}
-
-func (f *AgreementDetailsV3Fetcher) GetDetails(txhash common.Hash) (common.Address, interface{}, error) {
-	eClient, err := getChainClient(f.chain)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("getChainClient: %w", err)
-	}
-
-	agreementAddress, err := safeharbor_v3.GetAgreementAddress(txhash, eClient)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("GetAgreementAddress: %w", err)
-	}
-
-	v2Contract, err := adoptv2.NewAdoptiondetails(*agreementAddress, eClient)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("NewSafeHarbor: %w", err)
-	}
-
-	rawDetails, err := v2Contract.GetDetails(nil)
-	if err != nil {
-		return common.Address{}, nil, fmt.Errorf("GetAgreementDetails: %w", err)
-	}
-
-	details := types.AgreementDetailsV2{}
-	details.FromRawAgreementDetails(rawDetails)
-
-	// Best-effort naming for EVM chains using CAIP-2 eip155:<id>
-	details.TryNameAddressesByCAIP2(func(chainID int) (scan.Client, error) {
-		return getScanClient(chainID)
-	})
-
-	return *agreementAddress, details, nil
 }
 
 func addCantinaAdoption(
@@ -825,84 +298,6 @@ func addCantinaAdoption(
 	return nil
 }
 
-func refreshTvl(
-	fClient *firestore.Client,
-	protocolCol string,
-	slug string,
-) error {
-	//* Confirm protocol exists
-	protocolDocRef := fClient.Collection(protocolCol).Doc(slug)
-	protocolDoc, err := protocolDocRef.Get(context.Background())
-	if err != nil {
-		return fmt.Errorf("firestore.Get: %w", err)
-	}
-
-	if !protocolDoc.Exists() {
-		return fmt.Errorf("protocol not found in firestore")
-	}
-
-	//* Get the slug from the document
-	var protocol types.Protocol
-	err = protocolDoc.DataTo(&protocol)
-	if err != nil {
-		return fmt.Errorf("firestore.DataTo: %w", err)
-	}
-
-	slug = protocol.Slug
-
-	//* Fetch and update TVL
-	tvl, err := defiliama.GetTvl(protocol.Slug)
-	if err != nil {
-		return fmt.Errorf("defiliama.GetProtocol(slug=%v): %w", slug, err)
-	}
-
-	data := map[string]any{
-		"tvl": tvl,
-	}
-
-	_, err = protocolDocRef.Set(context.Background(), data, firestore.MergeAll)
-	if err != nil {
-		return fmt.Errorf("firestore.Set: %w", err)
-	}
-
-	slog.Info("Successfully refreshed TVL", "protocol", slug, "tvl", tvl)
-
-	return nil
-}
-
-func refreshChildContracts(
-	fClient *firestore.Client,
-	agreementCol string,
-	slug string,
-) error {
-	var dClient = deduab.NewClient()
-	var doc, err = fClient.Collection(agreementCol).Doc(slug).Get(context.Background())
-	if err != nil {
-		return fmt.Errorf("firestore.Get: %w", err)
-	}
-
-	var version types.AgreementVersion
-	if err := doc.DataTo(&version); err != nil {
-		return fmt.Errorf("firestore.DataTo(version): %w", err)
-	}
-
-	switch version.Version {
-	case types.SealV1:
-		err := refreshChildContractSealV1(doc, dClient)
-		if err != nil {
-			return fmt.Errorf("refreshChildContractSealV1: %w", err)
-		}
-
-	case types.ImmunefiV1:
-		return nil // ImmunefiV1 does not have child contracts to refresh
-	default:
-		slog.Warn("refreshChildContracts not implemented", "version", version.Version, "slug", slug)
-		return nil
-	}
-
-	return nil
-}
-
 func refreshAdoptionDate(
 	fClient *firestore.Client,
 	agreementCol string,
@@ -911,6 +306,10 @@ func refreshAdoptionDate(
 	doc, err := fClient.Collection(agreementCol).Doc(slug).Get(context.Background())
 	if err != nil {
 		return fmt.Errorf("firestore.Get: %w", err)
+	}
+
+	if _, managed := doc.Data()["registrationTimestamp"]; managed {
+		return nil
 	}
 
 	var version types.AgreementVersion
@@ -946,8 +345,10 @@ func refreshAdoptionDate(
 
 		agreement.CreatedAt = time.UnixMilli(int64(block.Time() * 1000))
 
-		// Update the document with the value of agreement
-		_, err = doc.Ref.Set(context.Background(), agreement)
+		_, err = doc.Ref.Update(context.Background(), []firestore.Update{
+			{Path: "createdAt", Value: agreement.CreatedAt},
+			{Path: "createdBlock", Value: agreement.CreatedBlock},
+		}, firestore.LastUpdateTime(doc.UpdateTime))
 		if err != nil {
 			return fmt.Errorf("firestore.Set: %w", err)
 		}
@@ -961,167 +362,78 @@ func refreshAdoptionDate(
 	return nil
 }
 
-func checkNewCantinaAdoptions(cClient *cantina.Client, fClient *firestore.Client, agreementCol string) ([]string, error) {
-	agreements, err := cClient.GetAgreements()
-	if err != nil {
-		return nil, fmt.Errorf("cantina.GetAgreements: %w", err)
+func refreshChildContractSealV1(ctx context.Context, doc *firestore.DocumentSnapshot, dClient *deduab.Client) error {
+	data := doc.Data()
+	details, _ := data["agreementDetails"].(map[string]any)
+	chains, ok := details["chains"].([]any)
+	if !ok {
+		return fmt.Errorf("missing V1 chains")
 	}
-
-	agreementDocs, err := fClient.Collection(agreementCol).Documents(context.Background()).GetAll()
-	if err != nil {
-		return nil, fmt.Errorf("firestore.GetAll: %w", err)
-	}
-
-	existingAdoptions := make(map[string]bool)
-	for _, doc := range agreementDocs {
-		existingAdoptions[doc.Ref.ID] = true
-	}
-
-	var newAdoptions []string
-	for _, agreement := range agreements {
-		if _, exists := existingAdoptions[agreement.Slug]; !exists {
-			newAdoptions = append(newAdoptions, agreement.Slug)
-		}
-	}
-	return newAdoptions, nil
-}
-
-func checkNewOnchainAdoptions(fClient *firestore.Client, agreementCol string) ([]string, error) {
-	existingAdoptions := make(map[string]bool)
-	agreementDocs, err := fClient.Collection(agreementCol).Documents(context.Background()).GetAll()
-	if err != nil {
-		return nil, fmt.Errorf("firestore.GetAll: %w", err)
-	}
-
-	for _, doc := range agreementDocs {
-		existingAdoptions[doc.Ref.ID] = true
-	}
-
-	// Fetch adoptions from all chains
-	var allNewAdoptions = make(map[string]bool)
-	for chainID := range config.SafeHarborV1Registries {
-		slog.Info("Checking chain for new adoptions...", "chainID", chainID)
-		adoptions, err := checkChainForAdoptions(chainID)
-		if err != nil {
-			slog.Warn("checkChainForAdoptions", "chainID", chainID, "error", err)
+	createdBlock, _ := data["createdBlock"].(int64)
+	registryChain, _ := data["registryChainId"].(int64)
+	var failures error
+	changed := false
+	for _, item := range chains {
+		chain, _ := item.(map[string]any)
+		if chain["id"] != int64(1) {
 			continue
 		}
-
-		for _, txHash := range adoptions {
-			if _, exists := existingAdoptions[txHash]; exists {
-				continue
-			}
-
-			chained_txhash := fmt.Sprintf("chain={%d} txhash={%s}", chainID, txHash)
-			allNewAdoptions[chained_txhash] = true
-		}
-		slog.Info("Checked chain for new adoptions", "chainID", chainID, "found", len(adoptions))
-	}
-
-	var newAdoptions []string
-	for txHash := range allNewAdoptions {
-		newAdoptions = append(newAdoptions, txHash)
-	}
-
-	return newAdoptions, nil
-}
-
-func checkChainForAdoptions(chainId int) ([]string, error) {
-	eClient, err := getChainClient(chainId)
-	if err != nil {
-		return nil, fmt.Errorf("getChainClient: %w", err)
-	}
-
-	contractAddress := config.SafeHarborV1Registries[chainId]
-
-	filter, err := safeharbor.NewSafeharborFilterer(contractAddress, eClient)
-	if err != nil {
-		return nil, fmt.Errorf("NewSafeharborFilterer: %w", err)
-	}
-
-	latestBlock, err := eClient.BlockNumber(context.Background())
-	if err != nil {
-		return nil, fmt.Errorf("BlockByNumber: %w", err)
-	}
-
-	var adoptions []string
-
-	//? 100k blocks should be enough to cover new adoptions since last check on all chains
-	fromBlock := latestBlock - 100_000
-	// Scan in 1000 block increments
-	for start := fromBlock; start < latestBlock; start += 1000 {
-		end := start + 1000
-		end = min(end, latestBlock)
-
-		// slog.Debug("Scanning blocks for adoptions...", "chainID", chainId, "start", start, "end", end)
-		opts := &bind.FilterOpts{
-			Start: start,
-			End:   &end,
-		}
-
-		// Get all adoption events
-		iter, err := filter.FilterSafeHarborAdoption(opts, nil)
-		if err != nil {
-			return nil, fmt.Errorf("FilterSafeHarborAdoption: %w", err)
-		}
-		defer iter.Close()
-
-		for iter.Next() {
-			event := iter.Event
-			txHash := event.Raw.TxHash.Hex()
-			adoptions = append(adoptions, txHash)
-		}
-
-		if iter.Error() != nil {
-			return nil, fmt.Errorf("event iteration error: %w", iter.Error())
-		}
-	}
-
-	return adoptions, nil
-}
-
-func refreshChildContractSealV1(doc *firestore.DocumentSnapshot, dClient *deduab.Client) error {
-	var agreement types.SafeHarborAgreementV1
-	if err := doc.DataTo(&agreement); err != nil {
-		return fmt.Errorf("firestore.DataTo(seal v1): %w", err)
-	}
-
-	for i, chain := range agreement.AgreementDetails.Chains {
-		for j, account := range chain.Accounts {
+		accounts, _ := chain["accounts"].([]any)
+		for _, item := range accounts {
+			account, _ := item.(map[string]any)
+			address := fieldString(account, "address")
 			var endBlock int
-
-			switch account.ChildContractScope {
-			case types.ChildContractScopeAll:
-				endBlock = 2147483647 // Nax for API
-			case types.ChildContractScopeExistingOnly:
-				endBlock = agreement.CreatedBlock
+			switch account["childContractScope"] {
+			case string(types.ChildContractScopeAll):
+				endBlock = 2147483647
+			case string(types.ChildContractScopeExistingOnly):
+				if registryChain != 1 {
+					continue
+				}
+				if createdBlock <= 0 {
+					failures = errors.Join(failures, fmt.Errorf("%s: missing Ethereum scope activation block", address))
+					continue
+				}
+				endBlock = int(createdBlock)
 			default:
 				continue
 			}
-
-			childContracts, err := dClient.GetDeployed(account.Address, endBlock, 32767, endBlock, 200)
+			if !common.IsHexAddress(address) {
+				failures = errors.Join(failures, fmt.Errorf("invalid Ethereum account %q", address))
+				continue
+			}
+			children, err := dClient.GetDeployed(ctx, address, endBlock, 32767, endBlock, 200)
 			if err != nil {
-				slog.Warn("GetDeployed", "address", account.Address, "error", err)
+				failures = errors.Join(failures, fmt.Errorf("%s: %w", address, err))
+				continue
 			}
-
-			account.Children = make([]types.ChildAccountV1, 0, len(childContracts))
-			for _, child := range childContracts {
-				account.Children = append(account.Children, types.ChildAccountV1{
-					Address: child.Address,
-					Name:    child.Name,
-				})
+			if children == nil || len(children) >= 200 {
+				failures = errors.Join(failures, fmt.Errorf("%s: Dedaub returned a missing or incomplete child list", address))
+				continue
 			}
-
-			agreement.AgreementDetails.Chains[i].Accounts[j] = account
+			scope := make([]types.ChildAccountV1, 0, len(children))
+			valid := true
+			for _, child := range children {
+				if !common.IsHexAddress(child.Address) {
+					failures = errors.Join(failures, fmt.Errorf("%s: Dedaub returned an invalid child address", address))
+					valid = false
+					break
+				}
+				scope = append(scope, types.ChildAccountV1{Address: child.Address, Name: child.Name})
+			}
+			if valid {
+				account["children"] = scope
+				changed = true
+			}
 		}
 	}
-
-	_, err := doc.Ref.Set(context.Background(), agreement)
-	if err != nil {
-		return fmt.Errorf("firestore.Set: %w", err)
+	if changed {
+		_, err := doc.Ref.Update(ctx, []firestore.Update{
+			{Path: "agreementDetails.chains", Value: chains},
+		}, firestore.LastUpdateTime(doc.UpdateTime))
+		failures = errors.Join(failures, err)
 	}
-
-	return nil
+	return failures
 }
 
 func uploadProtocol(fClient *firestore.Client, protocol types.Protocol, protocolCol string, force bool) (*firestore.DocumentRef, error) {
@@ -1146,22 +458,28 @@ func uploadProtocol(fClient *firestore.Client, protocol types.Protocol, protocol
 	return protocolDocRef, nil
 }
 
+func osRPCURL(chain int) string {
+	return os.Getenv(fmt.Sprintf("RPC_URL_%d", chain))
+}
+
 func getChainClient(chain int) (*ethclient.Client, error) {
-	rpcUrlEnv := fmt.Sprintf("RPC_URL_%d", chain)
-	rpcUrl := os.Getenv(rpcUrlEnv)
+	rpcUrl := osRPCURL(chain)
 	if rpcUrl == "" {
 		return nil, fmt.Errorf("Unsupported chain ID %d", chain)
 	}
 
 	eClient, err := ethclient.Dial(rpcUrl)
 	if err != nil {
-		return nil, fmt.Errorf("rpc.Dial: %w", err)
+		return nil, fmt.Errorf("could not dial RPC for chain %d", chain)
 	}
 	return eClient, nil
 }
 
 func getScanClient(chain int) (scan.Client, error) {
 	apiKey := os.Getenv("SCAN_KEY")
+	if apiKey == "" {
+		return nil, fmt.Errorf("SCAN_KEY is unset")
+	}
 	scanClient := scan.NewRateLimitedClient(apiKey, chain)
 	return scanClient, nil
 }

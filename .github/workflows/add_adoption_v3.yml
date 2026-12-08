@@ -1,4 +1,4 @@
-name: add_adoption_v2
+name: add_adoption_v3
 on:
     workflow_dispatch:
         inputs:
@@ -11,16 +11,22 @@ on:
             txhash:
                 description: "Adoption transaction hash"
                 required: true
+            logIndex:
+                description: "Receipt log index when the transaction has multiple adoption events"
             proposalUri:
                 description: "Adoption proposal uri"
             bugBounty:
                 description: "Bug Bounty uri"
+            approveTerms:
+                description: "Digest of the terms change reviewed in the import log"
             force:
                 description: "Force adoption addition"
                 type: boolean
 
 jobs:
-    add_adoption_v2:
+    add_adoption_v3:
+        permissions:
+            contents: read
         runs-on: ubuntu-latest
         name: "Add Adoption V3: ${{ github.event.inputs.slug }}"
 
@@ -38,14 +44,23 @@ jobs:
 
             - run: go mod download
 
-            - run: go build -o main cmd/main/main.go
+            - run: go build -o main ./cmd/main
 
-            - run: |
+            - name: Publish registration
+              env:
+                  SLUG: ${{ inputs.slug }}
+                  CHAIN: ${{ inputs.chain }}
+                  TXHASH: ${{ inputs.txhash }}
+                  LOG_INDEX: ${{ inputs.logIndex }}
+                  PROPOSAL_URI: ${{ inputs.proposalUri }}
+                  BUG_BOUNTY: ${{ inputs.bugBounty }}
+                  APPROVE_TERMS: ${{ inputs.approveTerms }}
+                  FORCE: ${{ inputs.force }}
+              run: |
+                args=()
+                if [ -n "$APPROVE_TERMS" ]; then args+=(--approve-terms="$APPROVE_TERMS"); fi
+                if [ -n "$LOG_INDEX" ]; then args+=(--log-index="$LOG_INDEX"); fi
                 ./main add-adoption-v3 \
-                  --slug="${{ github.event.inputs.slug }}" \
-                  --chain="${{ github.event.inputs.chain }}" \
-                  --txhash="${{ github.event.inputs.txhash }}" \
-                  --adoptionProposalUri="${{ github.event.inputs.proposalUri }}" \
-                  --bugBounty="${{ github.event.inputs.bugBounty }}" \
-                  --force=${{ github.event.inputs.force }} \
-                  --prod=true
+                  --slug="$SLUG" --chain="$CHAIN" --txhash="$TXHASH" \
+                  --adoptionProposalUri="$PROPOSAL_URI" --bugBounty="$BUG_BOUNTY" \
+                  --force="${FORCE:-false}" --prod=true "${args[@]}"

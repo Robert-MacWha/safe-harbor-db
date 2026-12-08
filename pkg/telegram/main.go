@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 )
 
 type TelegramMessage struct {
@@ -13,6 +14,8 @@ type TelegramMessage struct {
 	Text      string `json:"text"`
 	ParseMode string `json:"parse_mode,omitempty"`
 }
+
+var httpClient = &http.Client{Timeout: 15 * time.Second}
 
 func SendNotification(message string, botToken string, chatID string) error {
 	if botToken == "" || chatID == "" {
@@ -32,9 +35,9 @@ func SendNotification(message string, botToken string, chatID string) error {
 
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", botToken)
 
-	resp, err := http.Post(url, "application/json", bytes.NewBuffer(jsonData))
+	resp, err := httpClient.Post(url, "application/json", bytes.NewBuffer(jsonData))
 	if err != nil {
-		return fmt.Errorf("http.Post: %w", err)
+		return fmt.Errorf("Telegram notification request failed")
 	}
 	defer resp.Body.Close()
 

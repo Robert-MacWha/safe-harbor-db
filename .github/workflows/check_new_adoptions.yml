@@ -3,13 +3,27 @@ on:
     workflow_dispatch:
 
     schedule:
-       # Runs daily at 9:00 PM UTC (4:00 PM EST, 5:00 PM EDT)
         - cron: "0 21 * * *"
 
+concurrency:
+    group: safe-harbor-adoption-discovery
+    cancel-in-progress: false
+
 jobs:
-    update_tvl:
+    keep_enabled:
+        if: github.event_name == 'schedule'
+        permissions:
+            actions: write
+        uses: ./.github/workflows/keep_workflow_enabled.yml
+        with:
+            workflow: check_new_adoptions.yml
+
+    discovery:
+        permissions:
+            contents: read
         runs-on: ubuntu-latest
         name: "Check New Adoptions"
+        timeout-minutes: 90
 
         steps:
             - uses: actions/checkout@v4
@@ -25,7 +39,7 @@ jobs:
 
             - run: go mod download
 
-            - run: go build -o main cmd/main/main.go
+            - run: go build -o main ./cmd/main
 
             - name: Run the program
               run: |

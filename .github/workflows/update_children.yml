@@ -3,12 +3,20 @@ on:
     workflow_dispatch:
 
     schedule:
-        # Runs daily at 10:25 AM UTC (5:25 AM EST)
-        # Odd time used to avoid conflicts with other workflows
         - cron: "25 10 * * *"
 
 jobs:
+    keep_enabled:
+        if: github.event_name == 'schedule'
+        permissions:
+            actions: write
+        uses: ./.github/workflows/keep_workflow_enabled.yml
+        with:
+            workflow: update_children.yml
+
     update_children:
+        permissions:
+            contents: read
         runs-on: ubuntu-latest
         name: "Update Children: ${{ github.event.inputs.slug || 'all' }}"
 
@@ -26,7 +34,7 @@ jobs:
 
             - run: go mod download
 
-            - run: go build -o main cmd/main/main.go
+            - run: go build -o main ./cmd/main
 
             - name: Run the program
               run: |
