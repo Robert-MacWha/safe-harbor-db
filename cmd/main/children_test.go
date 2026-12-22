@@ -1,6 +1,7 @@
 package main
 
 import (
+	"SHDB/pkg/types"
 	"github.com/ethereum/go-ethereum/common"
 	"testing"
 )
@@ -17,5 +18,18 @@ func TestMergeChildren(t *testing.T) {
 	}
 	if v, err := mergeChildren(old, []common.Address{b, a}); err != nil || len(v) != 2 || v[0].(map[string]any)["name"] != "existing" {
 		t.Fatal("existing metadata lost")
+	}
+}
+
+func TestActiveV1Agreements(t *testing.T) {
+	versions := map[string]string{"older": string(types.SealV1), "current": string(types.SealV1), "new": "SEAL-V3"}
+	selected, err := activeV1Agreements(map[string]string{"a": "current", "b": "current", "c": "new"}, versions)
+	if err != nil || len(selected) != 1 || !selected["current"] {
+		t.Fatal(selected, err)
+	}
+	for _, refs := range []map[string]string{nil, {"a": "missing"}, {"a": "new"}, {"a": "current", "b": ""}} {
+		if _, err := activeV1Agreements(refs, versions); err == nil {
+			t.Fatal("invalid selection accepted")
+		}
 	}
 }

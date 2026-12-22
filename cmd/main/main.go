@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/ethereum/go-ethereum/rpc"
 	"log/slog"
 	"math/big"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"cloud.google.com/go/firestore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/joho/godotenv"
 	"github.com/lmittmann/tint"
 	"github.com/urfave/cli/v2"
@@ -181,7 +181,7 @@ func runAddCantinaAdoption(cCtx *cli.Context) error {
 
 func runRefreshChildContracts(cCtx *cli.Context) error {
 	_ = godotenv.Load()
-	_, agreementCol := getCollectionNames(cCtx)
+	protocolCol, agreementCol := getCollectionNames(cCtx)
 	fClient, err := firebase.NewFirestoreClient()
 	if err != nil {
 		return fmt.Errorf("NewFirestoreClient: %w", err)
@@ -194,6 +194,29 @@ func runRefreshChildContracts(cCtx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	// A protocol points at its current agreement. Previous versions remain
+	// in the collection as historical records and must not acquire new children.
+	protocols, err := fClient.Collection(protocolCol).Documents(ctx).GetAll()
+	if err != nil {
+		return err
+	}
+	refs := map[string]string{}
+	for _, p := range protocols {
+		r, _ := p.Data()["safeHarborAgreement"].(*firestore.DocumentRef)
+		if r == nil {
+			return fmt.Errorf("missing agreement reference for protocol %s", p.Ref.ID)
+		}
+		refs[p.Ref.ID] = r.Path
+	}
+	versions := map[string]string{}
+	for _, d := range documents {
+		versions[d.Ref.Path] = fieldString(d.Data(), "version")
+	}
+	active, err := activeV1Agreements(refs, versions)
+	if err != nil {
+		return err
+	}
+	slog.Info("Selected current Ethereum refresh candidates", "protocols", len(protocols), "allAgreements", len(documents), "currentV1", len(active))
 	key := os.Getenv("SCAN_KEY")
 	if key == "" {
 		return errors.New("SCAN_KEY required for Etherscan V2")
@@ -219,7 +242,7 @@ func runRefreshChildContracts(cCtx *cli.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(failures, err)
 		}
-		if doc.Data()["version"] != string(types.SealV1) {
+		if !active[doc.Ref.Path] {
 			continue
 		}
 		if err := refreshChildContractSealV1(ctx, doc, client, eth, head.Number, dry); err != nil {
@@ -229,6 +252,21 @@ func runRefreshChildContracts(cCtx *cli.Context) error {
 	return failures
 }
 
+func activeV1Agreements(refs, versions map[string]string) (map[string]bool, error) {
+	active := map[string]bool{}
+	for protocol, path := range refs {
+		if path == "" || versions[path] == "" {
+			return nil, fmt.Errorf("unresolved agreement for protocol %s", protocol)
+		}
+		if versions[path] == string(types.SealV1) {
+			active[path] = true
+		}
+	}
+	if len(active) == 0 {
+		return nil, errors.New("no current V1 agreements found; verify Firestore collections")
+	}
+	return active, nil
+}
 func runRefreshAdoptionDates(cCtx *cli.Context) error {
 	_ = godotenv.Load()
 
