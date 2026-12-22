@@ -202,9 +202,14 @@ func runRefreshChildContracts(cCtx *cli.Context) error {
 	}
 	refs := map[string]string{}
 	for _, p := range protocols {
-		r, _ := p.Data()["safeHarborAgreement"].(*firestore.DocumentRef)
+		// The field is optional for protocols with no published adoption.
+		value := p.Data()["safeHarborAgreement"]
+		if value == nil {
+			continue
+		}
+		r, _ := value.(*firestore.DocumentRef)
 		if r == nil {
-			return fmt.Errorf("missing agreement reference for protocol %s", p.Ref.ID)
+			return fmt.Errorf("invalid agreement reference for protocol %s", p.Ref.ID)
 		}
 		refs[p.Ref.ID] = r.Path
 	}
@@ -216,7 +221,7 @@ func runRefreshChildContracts(cCtx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	slog.Info("Selected current Ethereum refresh candidates", "protocols", len(protocols), "allAgreements", len(documents), "currentV1", len(active))
+	slog.Info("Selected current Ethereum refresh candidates", "protocols", len(protocols), "unlinked", len(protocols)-len(refs), "allAgreements", len(documents), "currentV1", len(active))
 	key := os.Getenv("SCAN_KEY")
 	if key == "" {
 		return errors.New("SCAN_KEY required for Etherscan V2")
