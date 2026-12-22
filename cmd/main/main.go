@@ -2,7 +2,6 @@ package main
 
 import (
 	"SHDB/pkg/cantina"
-	"SHDB/pkg/deduab"
 	"SHDB/pkg/defiliama"
 	"SHDB/pkg/firebase"
 	"SHDB/pkg/scan"
@@ -12,12 +11,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"os"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/firestore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/joho/godotenv"
 	"github.com/lmittmann/tint"
 	"github.com/urfave/cli/v2"
@@ -89,6 +91,7 @@ func main() {
 				Usage:  "Refresh the child contracts of all agreements in the database",
 				Action: runRefreshChildContracts,
 				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "dry-run", Usage: "Validate child discovery without writing"},
 					&cli.BoolFlag{
 						Name:  "prod",
 						Usage: "Run in production mode. If false, writes to a test collection",
@@ -178,7 +181,7 @@ func runAddCantinaAdoption(cCtx *cli.Context) error {
 
 func runRefreshChildContracts(cCtx *cli.Context) error {
 	_ = godotenv.Load()
-	_, agreementCol := getCollectionNames(cCtx)
+	protocolCol, agreementCol := getCollectionNames(cCtx)
 	fClient, err := firebase.NewFirestoreClient()
 	if err != nil {
 		return fmt.Errorf("NewFirestoreClient: %w", err)
@@ -191,22 +194,84 @@ func runRefreshChildContracts(cCtx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	client := deduab.NewClient()
+	// A protocol points at its current agreement. Previous versions remain
+	// in the collection as historical records and must not acquire new children.
+	protocols, err := fClient.Collection(protocolCol).Documents(ctx).GetAll()
+	if err != nil {
+		return err
+	}
+	refs := map[string]string{}
+	for _, p := range protocols {
+		// The field is optional for protocols with no published adoption.
+		value := p.Data()["safeHarborAgreement"]
+		if value == nil {
+			continue
+		}
+		r, _ := value.(*firestore.DocumentRef)
+		if r == nil {
+			return fmt.Errorf("invalid agreement reference for protocol %s", p.Ref.ID)
+		}
+		refs[p.Ref.ID] = r.Path
+	}
+	versions := map[string]string{}
+	for _, d := range documents {
+		versions[d.Ref.Path] = fieldString(d.Data(), "version")
+	}
+	active, err := activeV1Agreements(refs, versions)
+	if err != nil {
+		return err
+	}
+	slog.Info("Selected current Ethereum refresh candidates", "protocols", len(protocols), "unlinked", len(protocols)-len(refs), "allAgreements", len(documents), "currentV1", len(active))
+	key := os.Getenv("SCAN_KEY")
+	if key == "" {
+		return errors.New("SCAN_KEY required for Etherscan V2")
+	}
+	client := scan.NewRateLimitedClient(key, 1)
+	eth, err := getChainClient(1)
+	if err != nil {
+		return err
+	}
+	defer eth.Close()
+	id, err := eth.ChainID(ctx)
+	if err != nil || id.Cmp(big.NewInt(1)) != 0 {
+		return errors.New("cannot verify Ethereum RPC chain ID")
+	}
+	head, err := eth.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
+	if err != nil {
+		return errors.New("cannot read finalized Ethereum block")
+	}
+	dry := cCtx.Bool("dry-run")
+	slog.Info("Refreshing Ethereum child contracts", "dryRun", dry, "block", head.Number)
 	var failures error
 	for _, doc := range documents {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(failures, err)
 		}
-		if doc.Data()["version"] != string(types.SealV1) {
+		if !active[doc.Ref.Path] {
 			continue
 		}
-		if err := refreshChildContractSealV1(ctx, doc, client); err != nil {
+		if err := refreshChildContractSealV1(ctx, doc, client, eth, head.Number, dry); err != nil {
 			failures = errors.Join(failures, fmt.Errorf("%s: %w", doc.Ref.ID, err))
 		}
 	}
 	return failures
 }
 
+func activeV1Agreements(refs, versions map[string]string) (map[string]bool, error) {
+	active := map[string]bool{}
+	for protocol, path := range refs {
+		if path == "" || versions[path] == "" {
+			return nil, fmt.Errorf("unresolved agreement for protocol %s", protocol)
+		}
+		if versions[path] == string(types.SealV1) {
+			active[path] = true
+		}
+	}
+	if len(active) == 0 {
+		return nil, errors.New("no current V1 agreements found; verify Firestore collections")
+	}
+	return active, nil
+}
 func runRefreshAdoptionDates(cCtx *cli.Context) error {
 	_ = godotenv.Load()
 
@@ -362,7 +427,7 @@ func refreshAdoptionDate(
 	return nil
 }
 
-func refreshChildContractSealV1(ctx context.Context, doc *firestore.DocumentSnapshot, dClient *deduab.Client) error {
+func refreshChildContractSealV1(ctx context.Context, doc *firestore.DocumentSnapshot, client *scan.RateLimitedClient, eth *ethclient.Client, head *big.Int, dry bool) error {
 	data := doc.Data()
 	details, _ := data["agreementDetails"].(map[string]any)
 	chains, ok := details["chains"].([]any)
@@ -385,12 +450,12 @@ func refreshChildContractSealV1(ctx context.Context, doc *firestore.DocumentSnap
 			var endBlock int
 			switch account["childContractScope"] {
 			case string(types.ChildContractScopeAll):
-				endBlock = 2147483647
+				endBlock = int(head.Uint64())
 			case string(types.ChildContractScopeExistingOnly):
 				if registryChain != 1 {
 					continue
 				}
-				if createdBlock <= 0 {
+				if createdBlock <= 0 || createdBlock > head.Int64() {
 					failures = errors.Join(failures, fmt.Errorf("%s: missing Ethereum scope activation block", address))
 					continue
 				}
@@ -402,32 +467,39 @@ func refreshChildContractSealV1(ctx context.Context, doc *firestore.DocumentSnap
 				failures = errors.Join(failures, fmt.Errorf("invalid Ethereum account %q", address))
 				continue
 			}
-			children, err := dClient.GetDeployed(ctx, address, endBlock, 32767, endBlock, 200)
+			parent := common.HexToAddress(address)
+			code, err := eth.CodeAt(ctx, parent, head)
+			if err != nil {
+				failures = errors.Join(failures, fmt.Errorf("%s: cannot verify Ethereum contract", address))
+				continue
+			}
+			if len(code) == 0 || (len(code) == 23 && code[0] == 0xef && code[1] == 1 && code[2] == 0) {
+				fmt.Printf("::warning::%s has no regular contract code; preserving child list\n", parent.Hex())
+				continue
+			}
+			children, err := client.Deployed(ctx, parent, uint64(endBlock))
+			if errors.Is(err, scan.ErrLargeFactory) {
+				fmt.Printf("::warning::%s has at least 200 children; preserving embedded child list\n", parent.Hex())
+				continue
+			}
 			if err != nil {
 				failures = errors.Join(failures, fmt.Errorf("%s: %w", address, err))
 				continue
 			}
-			if children == nil || len(children) >= 200 {
-				failures = errors.Join(failures, fmt.Errorf("%s: Dedaub returned a missing or incomplete child list", address))
+			scope, err := mergeChildren(account["children"], children)
+			if err != nil {
+				failures = errors.Join(failures, fmt.Errorf("%s: %w", address, err))
 				continue
 			}
-			scope := make([]types.ChildAccountV1, 0, len(children))
-			valid := true
-			for _, child := range children {
-				if !common.IsHexAddress(child.Address) {
-					failures = errors.Join(failures, fmt.Errorf("%s: Dedaub returned an invalid child address", address))
-					valid = false
-					break
-				}
-				scope = append(scope, types.ChildAccountV1{Address: child.Address, Name: child.Name})
-			}
-			if valid {
+			slog.Info("Validated child list", "parent", address, "count", len(scope))
+			if scope != nil {
 				account["children"] = scope
 				changed = true
 			}
+
 		}
 	}
-	if changed {
+	if changed && !dry {
 		_, err := doc.Ref.Update(ctx, []firestore.Update{
 			{Path: "agreementDetails.chains", Value: chains},
 		}, firestore.LastUpdateTime(doc.UpdateTime))
@@ -495,4 +567,37 @@ func getCollectionNames(cCtx *cli.Context) (protocolCol string, agreementCol str
 	}
 
 	return protocolCol, agreementCol
+}
+
+// Only append new deployments. A disappearing child may signal an incomplete
+// response; retain existing records (including names) and surface the issue.
+func mergeChildren(old any, addresses []common.Address) ([]any, error) {
+	entries, ok := old.([]any)
+	if old != nil && !ok {
+		return nil, errors.New("invalid saved child list")
+	}
+	known := make(map[string]bool)
+	for _, e := range entries {
+		row, _ := e.(map[string]any)
+		address := fieldString(row, "address")
+		if !common.IsHexAddress(address) {
+			return nil, errors.New("invalid saved child address")
+		}
+		known[strings.ToLower(address)] = true
+	}
+	result := append([]any{}, entries...)
+	for _, addr := range addresses {
+		k := strings.ToLower(addr.Hex())
+		if !known[k] {
+			result = append(result, types.ChildAccountV1{Address: addr.Hex()})
+		}
+		delete(known, k)
+	}
+	if len(known) > 0 {
+		return nil, fmt.Errorf("index missing %d saved children", len(known))
+	}
+	if len(result) == len(entries) {
+		return nil, nil
+	}
+	return result, nil
 }

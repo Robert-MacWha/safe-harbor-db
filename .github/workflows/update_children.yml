@@ -1,6 +1,11 @@
 name: update_children
 on:
     workflow_dispatch:
+        inputs:
+            dry_run:
+                description: "Validate without writing to Firestore"
+                type: boolean
+                default: true
 
     schedule:
         - cron: "25 10 * * *"
@@ -39,4 +44,4 @@ jobs:
             - name: Run the program
               run: |
                   ./main refresh-child-contracts \
-                    --prod=true
+                    --prod=true --dry-run=${{ inputs.dry_run || false }}
